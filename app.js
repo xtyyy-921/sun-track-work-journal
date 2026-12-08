@@ -20,6 +20,7 @@ let lastSyncedPayload = "";
 let authMode = "login";
 let passwordRecoveryMode = false;
 let fileOperationBusy = false;
+let pendingNoteFiles = [];
 const hadLegacyLocalStateAtBoot = Boolean(localStorage.getItem(STORAGE_KEY));
 const FILE_BUCKET = "work-files";
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -83,6 +84,7 @@ function normalizeState(rawState) {
     for (const file of project.publicFiles) file.kind ||= "link";
     for (const node of project.nodes) {
       node.notes ||= [];
+      for (const note of node.notes) note.attachments ||= [];
       node.tasks ||= [];
       node.files ||= [];
       for (const file of node.files) file.kind ||= "link";
@@ -206,7 +208,7 @@ async function openStoredFile(file) {
 }
 
 async function removeStoredFiles(files) {
-  const paths = files.filter((file) => file?.kind === "upload" && file.storagePath).map((file) => file.storagePath);
+  const paths = [...new Set(files.filter((file) => file?.kind === "upload" && file.storagePath).map((file) => file.storagePath))];
   if (!paths.length || !cloudEnabled || !cloudSession) return;
   const { error } = await cloudClient.storage.from(FILE_BUCKET).remove(paths);
   if (error) throw error;
@@ -216,7 +218,57 @@ function projectStoredFiles(project) {
   return [
     ...(project.publicFiles || []),
     ...(project.nodes || []).flatMap((node) => node.files || []),
+    ...(project.nodes || []).flatMap((node) =>
+      (node.notes || []).flatMap((note) => note.attachments || []),
+    ),
   ];
+}
+
+function resetPendingNoteFiles() {
+  for (const item of pendingNoteFiles)
+    if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+  pendingNoteFiles = [];
+}
+
+function addPendingNoteFiles(files) {
+  let added = 0;
+  for (const file of files) {
+    if (!file?.size) continue;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      showToast(`“${file.name || "图片"}”超过 10 MB，未加入`);
+      continue;
+    }
+    pendingNoteFiles.push({
+      id: uid("pending-file"),
+      file,
+      previewUrl: file.type?.startsWith("image/") ? URL.createObjectURL(file) : "",
+    });
+    added += 1;
+  }
+  return added;
+}
+
+async function uploadPendingNoteFiles(project, node) {
+  const uploaded = [];
+  try {
+    for (const item of pendingNoteFiles)
+      uploaded.push(await uploadAttachment(item.file, project, node));
+    return uploaded;
+  } catch (error) {
+    await removeStoredFiles(uploaded).catch(() => {});
+    throw error;
+  }
+}
+
+async function hydratePrivateImages() {
+  if (!cloudEnabled || !cloudSession) return;
+  const images = [...document.querySelectorAll("[data-note-image-path]")];
+  await Promise.allSettled(images.map(async (image) => {
+    const { data, error } = await cloudClient.storage
+      .from(FILE_BUCKET)
+      .createSignedUrl(image.dataset.noteImagePath, 3600);
+    if (!error && data?.signedUrl) image.src = data.signedUrl;
+  }));
 }
 
 function cloudUserProfile(user) {
@@ -511,6 +563,15 @@ function formatDate(value) {
   }).format(new Date(`${value}T00:00:00`));
 }
 
+function todayDateValue() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
 function statusText(status) {
   return (
     {
@@ -580,6 +641,7 @@ function render() {
   `;
   document.title = `${viewTitle()}｜小太阳工作轨迹`;
   saveState();
+  hydratePrivateImages();
   if (state.highlightTaskId) {
     const taskId = state.highlightTaskId;
     requestAnimationFrame(() => {
@@ -936,12 +998,18 @@ function renderNoteReader(project, node) {
     state.activeNoteId = null;
     return renderNodeWorkspace(project, node);
   }
-  return `<div class="editor-content">
+  const canEdit = project.status !== "closed" && projectPermission(project) !== "view";
+  const attachments = note.attachments || [];
+  const images = attachments.filter((file) => file.mimeType?.startsWith("image/"));
+  const files = attachments.filter((file) => !file.mimeType?.startsWith("image/"));
+  return `<div class="editor-content" ${canEdit ? `data-edit-type="note" data-edit-id="${note.id}" data-context-type="note" data-context-id="${note.id}" title="双击文字或右键可编辑"` : ""}>
     <button class="back-link" data-action="close-note">← 返回“${escapeHtml(node?.title || "节点")}”</button>
     <h1 style="margin-top:28px">${escapeHtml(note.title)}</h1>
     <div class="editor-meta"><span>${escapeHtml(note.author)}</span><span>·</span><span>${formatDate(note.date)}</span><span>·</span><span>${statusText(note.status)}</span></div>
     <div class="badge">${note.nodeIds.map((id) => escapeHtml(project.nodes.find((n) => n.id === id)?.title || "")).filter(Boolean).join(" · ")}</div>
     <div style="margin-top:30px">${escapeHtml(note.content).split("\n").filter(Boolean).map((line) => `<p>${line}</p>`).join("")}</div>
+    ${images.length ? `<div class="note-image-gallery">${images.map((image) => `<figure><img data-note-image-path="${escapeHtml(image.storagePath)}" alt="${escapeHtml(image.name || "笔记图片")}" /><figcaption>${escapeHtml(image.name || "笔记图片")}</figcaption></figure>`).join("")}</div>` : ""}
+    ${files.length ? `<section class="note-attachments"><h3>附件</h3>${files.map((file) => `<button class="note-attachment" data-action="open-note-attachment" data-note-id="${note.id}" data-file-id="${file.id}"><span>📎</span><span><strong>${escapeHtml(file.name)}</strong><small>${escapeHtml(formatFileSize(file.size) || "云端文件")}</small></span></button>`).join("")}</section>` : ""}
   </div>`;
 }
 
@@ -1047,8 +1115,16 @@ async function acceptConfirmation() {
       const context = findFile(confirmation.entityId);
       if (context) await removeStoredFiles([context.file]);
     } else if (confirmation.entityType === "node") {
-      const node = nodeById(projectById(), confirmation.entityId);
-      if (node) await removeStoredFiles(node.files || []);
+      const project = projectById();
+      const node = nodeById(project, confirmation.entityId);
+      if (node) {
+        const otherNoteIds = new Set(project.nodes.filter((item) => item.id !== node.id).flatMap((item) => item.notes.map((note) => note.id)));
+        const exclusiveAttachments = node.notes.filter((note) => !otherNoteIds.has(note.id)).flatMap((note) => note.attachments || []);
+        await removeStoredFiles([...(node.files || []), ...exclusiveAttachments]);
+      }
+    } else if (confirmation.entityType === "note") {
+      const note = findNote(confirmation.entityId);
+      if (note) await removeStoredFiles(note.attachments || []);
     }
     deleteEntity(confirmation.entityType, confirmation.entityId);
     showToast(`${confirmation.entityLabel}已删除`);
@@ -1154,6 +1230,15 @@ function nodeModal() {
   );
 }
 
+function renderPendingNoteFiles() {
+  return `<div class="note-file-previews" data-note-file-previews>${pendingNoteFiles.map((item) => `<div class="note-file-preview">${item.previewUrl ? `<img src="${escapeHtml(item.previewUrl)}" alt="待上传图片" />` : `<span class="note-file-icon">📎</span>`}<span class="note-file-name">${escapeHtml(item.file.name || "粘贴的图片")}</span><button type="button" data-action="remove-pending-note-file" data-file-id="${item.id}" aria-label="移除文件">×</button></div>`).join("")}</div>`;
+}
+
+function refreshPendingNoteFiles() {
+  const container = document.querySelector("[data-note-file-previews]");
+  if (container) container.outerHTML = renderPendingNoteFiles();
+}
+
 function noteModal() {
   const project = projectById();
   const isOwner = project?.owner === currentUser().name;
@@ -1166,9 +1251,10 @@ function noteModal() {
     `<form id="note-form"><div class="form-grid">
       <div class="field full"><label>笔记标题</label><input required name="title" /></div>
       <div class="field full"><label>关联节点（可多选）</label><select name="nodeIds" multiple size="4">${project.nodes.map((node) => `<option value="${node.id}" ${node.id === state.activeNodeId ? "selected" : ""}>${escapeHtml(node.title)}</option>`).join("")}</select></div>
-      <div class="field"><label>记录日期</label><input required type="date" name="date" value="2026-07-30" /></div>
+      <div class="field"><label>记录日期</label><input required type="date" name="date" value="${todayDateValue()}" /></div>
       <div class="field"><label>浏览权限</label><select name="visibility"><option>作者与负责人</option><option>项目全体成员</option><option>指定成员</option></select></div>
-      <div class="field full"><label>正文</label><textarea required name="content" style="min-height:220px" placeholder="记录实际完成的工作、遇到的问题与解决方式……"></textarea></div>
+      <div class="field full"><label>正文</label><textarea required name="content" data-note-content style="min-height:220px" placeholder="记录实际完成的工作、遇到的问题与解决方式……；可直接粘贴截图"></textarea></div>
+      <div class="field full"><label>图片与附件</label><input type="file" name="noteFiles" data-note-file-input multiple /><small class="field-hint">支持选择多个文件，也可在正文中直接粘贴图片；单个文件最大 10 MB。</small>${renderPendingNoteFiles()}</div>
     </div><div class="modal-actions"><button type="button" class="button" data-action="close-modal">取消</button><button class="button primary">${requiresReview ? "提交审核" : "创建笔记"}</button></div></form>`,
     true,
   );
@@ -1298,7 +1384,8 @@ function editModal() {
         <div class="field full"><label>笔记标题</label><input required name="title" value="${escapeHtml(note.title)}" /></div>
         <div class="field"><label>记录日期</label><input required type="date" name="date" value="${escapeHtml(note.date)}" /></div>
         <div class="field"><label>浏览权限</label><select name="visibility"><option ${note.visibility === "作者与负责人" ? "selected" : ""}>作者与负责人</option><option ${note.visibility === "项目全体成员" ? "selected" : ""}>项目全体成员</option><option ${note.visibility === "指定成员" ? "selected" : ""}>指定成员</option></select></div>
-        <div class="field full"><label>正文</label><textarea required name="content" style="min-height:220px">${escapeHtml(note.content)}</textarea></div>
+        <div class="field full"><label>正文</label><textarea required name="content" data-note-content style="min-height:220px">${escapeHtml(note.content)}</textarea></div>
+        <div class="field full"><label>继续添加图片与附件</label><input type="file" name="noteFiles" data-note-file-input multiple /><small class="field-hint">现有附件会保留；支持选择多个文件或直接粘贴图片。</small>${renderPendingNoteFiles()}</div>
       </div><div class="modal-actions"><button type="button" class="button" data-action="close-modal">取消</button><button class="button primary">保存修改</button></div></form>`,
       true,
     );
@@ -1370,6 +1457,7 @@ function renderContextMenu() {
 }
 
 function openEditor(type, id) {
+  if (type === "note") resetPendingNoteFiles();
   state.editing = { type, id };
   state.modal = "edit";
   state.contextMenu = null;
@@ -1500,6 +1588,7 @@ document.addEventListener("click", async (event) => {
     state.activeNoteId = null;
   } else if (action === "open-project-modal") state.modal = "project";
   else if (action === "close-modal") {
+    resetPendingNoteFiles();
     state.modal = null;
     state.editing = null;
   }
@@ -1513,7 +1602,10 @@ document.addEventListener("click", async (event) => {
     state.activeNodeId = target.dataset.nodeId;
     state.activeNoteId = null;
   } else if (action === "open-node-modal") state.modal = "node";
-  else if (action === "open-note-modal") state.modal = "note";
+  else if (action === "open-note-modal") {
+    resetPendingNoteFiles();
+    state.modal = "note";
+  }
   else if (action === "open-task-modal") state.modal = "task";
   else if (action === "open-file-modal") state.modal = "file";
   else if (action === "open-public-files") {
@@ -1543,6 +1635,20 @@ document.addEventListener("click", async (event) => {
   }
   else if (action === "open-note") state.activeNoteId = target.dataset.noteId;
   else if (action === "close-note") state.activeNoteId = null;
+  else if (action === "open-note-attachment") {
+    const note = findNote(target.dataset.noteId);
+    const file = (note?.attachments || []).find((item) => item.id === target.dataset.fileId);
+    if (file) await openStoredFile(file);
+  }
+  else if (action === "remove-pending-note-file") {
+    const index = pendingNoteFiles.findIndex((item) => item.id === target.dataset.fileId);
+    if (index >= 0) {
+      if (pendingNoteFiles[index].previewUrl) URL.revokeObjectURL(pendingNoteFiles[index].previewUrl);
+      pendingNoteFiles.splice(index, 1);
+      refreshPendingNoteFiles();
+    }
+    return;
+  }
   else if (action === "toggle-task") {
     if (projectPermission(findTaskContext(target.dataset.taskId)?.project) === "view") {
       showToast("你对这个项目只有查看权限");
@@ -1748,6 +1854,7 @@ document.addEventListener("dblclick", (event) => {
     render();
     return;
   }
+  if (event.target.closest("[data-action]")) return;
   const editable = event.target.closest("[data-edit-type]");
   if (!editable || projectById()?.status === "closed" || projectPermission(projectById()) === "view" || (editable.dataset.editType === "node" && !canCurrentUserEditNodes(projectById()))) return;
   event.preventDefault();
@@ -1827,6 +1934,13 @@ document.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("change", (event) => {
+  if (event.target.matches("[data-note-file-input]")) {
+    const added = addPendingNoteFiles([...event.target.files]);
+    event.target.value = "";
+    refreshPendingNoteFiles();
+    if (added) showToast(`已加入 ${added} 个文件，保存笔记后上传`);
+    return;
+  }
   if (event.target.id === "project-filter") {
     state.projectFilter = event.target.value;
     render();
@@ -1874,6 +1988,19 @@ document.addEventListener("compositionend", (event) => {
   event.target.dataset.composing = "false";
   clearTimeout(searchTimer);
   updateSearch(event.target);
+});
+
+document.addEventListener("paste", (event) => {
+  if (!event.target.matches("[data-note-content]")) return;
+  const images = [...(event.clipboardData?.items || [])]
+    .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+    .map((item) => item.getAsFile())
+    .filter(Boolean);
+  if (!images.length) return;
+  event.preventDefault();
+  const added = addPendingNoteFiles(images);
+  refreshPendingNoteFiles();
+  if (added) showToast("图片已加入笔记，保存后上传到云端");
 });
 
 document.addEventListener("submit", async (event) => {
@@ -2006,14 +2133,31 @@ document.addEventListener("submit", async (event) => {
     state.modal = null;
     showToast("流程节点已创建");
   } else if (event.target.id === "note-form") {
+    if (fileOperationBusy) return;
     const project = projectById();
     const author = currentUser().name;
     const nodeIds = [...event.target.elements.nodeIds.selectedOptions].map(
       (option) => option.value,
     );
     const primaryNode = nodeById(project);
+    const noteId = uid("note");
+    const submitButton = event.target.querySelector("button[type='submit']");
+    fileOperationBusy = true;
+    submitButton.disabled = true;
+    submitButton.textContent = pendingNoteFiles.length ? "正在上传附件……" : "正在保存……";
+    let attachments;
+    try {
+      attachments = await uploadPendingNoteFiles(project, primaryNode);
+    } catch (error) {
+      fileOperationBusy = false;
+      submitButton.disabled = false;
+      submitButton.textContent = "创建笔记";
+      showToast(`附件上传失败：${error.message}`);
+      return;
+    }
+    fileOperationBusy = false;
     const note = {
-      id: uid("note"),
+      id: noteId,
       title: data.get("title"),
       date: data.get("date"),
       author,
@@ -2021,6 +2165,7 @@ document.addEventListener("submit", async (event) => {
       visibility: data.get("visibility"),
       nodeIds,
       content: data.get("content"),
+      attachments,
     };
     for (const nodeId of nodeIds) {
       const node = nodeById(project, nodeId);
@@ -2028,6 +2173,7 @@ document.addEventListener("submit", async (event) => {
         node.notes.push(note);
     }
     state.modal = null;
+    resetPendingNoteFiles();
     state.activeNodeId = primaryNode.id;
     showToast(note.status === "included" ? "笔记已创建并纳入流程" : "笔记已提交审核");
   } else if (event.target.id === "task-form") {
@@ -2121,7 +2267,25 @@ document.addEventListener("submit", async (event) => {
     state.editing = null;
     showToast("节点修改已保存");
   } else if (event.target.id === "edit-note-form") {
+    if (fileOperationBusy) return;
     const id = state.editing.id;
+    const editProject = projectById();
+    const editNode = nodeById(editProject);
+    const submitButton = event.target.querySelector("button[type='submit']");
+    fileOperationBusy = true;
+    submitButton.disabled = true;
+    submitButton.textContent = pendingNoteFiles.length ? "正在上传附件……" : "正在保存……";
+    let newAttachments;
+    try {
+      newAttachments = await uploadPendingNoteFiles(editProject, editNode);
+    } catch (error) {
+      fileOperationBusy = false;
+      submitButton.disabled = false;
+      submitButton.textContent = "保存修改";
+      showToast(`附件上传失败：${error.message}`);
+      return;
+    }
+    fileOperationBusy = false;
     for (const project of state.projects)
       for (const node of project.nodes)
         for (const note of node.notes)
@@ -2130,9 +2294,11 @@ document.addEventListener("submit", async (event) => {
             note.date = data.get("date");
             note.visibility = data.get("visibility");
             note.content = data.get("content");
+            note.attachments = [...(note.attachments || []), ...newAttachments];
           }
     state.modal = null;
     state.editing = null;
+    resetPendingNoteFiles();
     showToast("笔记修改已保存");
   } else if (event.target.id === "edit-task-form") {
     const context = findTaskContext(state.editing.id);

@@ -152,7 +152,7 @@ function safeFileName(name) {
   const dot = name.lastIndexOf(".");
   const extension = dot > -1 ? name.slice(dot).replace(/[^a-zA-Z0-9.]/g, "") : "";
   const base = (dot > -1 ? name.slice(0, dot) : name)
-    .replace(/[^\p{L}\p{N}_-]+/gu, "-")
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 80) || "file";
   return `${base}${extension.slice(0, 12)}`;
@@ -1255,7 +1255,7 @@ function noteModal() {
       <div class="field"><label>浏览权限</label><select name="visibility"><option>作者与负责人</option><option>项目全体成员</option><option>指定成员</option></select></div>
       <div class="field full"><label>正文</label><textarea required name="content" data-note-content style="min-height:220px" placeholder="记录实际完成的工作、遇到的问题与解决方式……；可直接粘贴截图"></textarea></div>
       <div class="field full"><label>图片与附件</label><input type="file" name="noteFiles" data-note-file-input multiple /><small class="field-hint">支持选择多个文件，也可在正文中直接粘贴图片；单个文件最大 10 MB。</small>${renderPendingNoteFiles()}</div>
-    </div><div class="modal-actions"><button type="button" class="button" data-action="close-modal">取消</button><button class="button primary">${requiresReview ? "提交审核" : "创建笔记"}</button></div></form>`,
+    </div><div class="modal-actions"><button type="button" class="button" data-action="close-modal">取消</button><button type="submit" class="button primary">${requiresReview ? "提交审核" : "创建笔记"}</button></div></form>`,
     true,
   );
 }
@@ -1386,7 +1386,7 @@ function editModal() {
         <div class="field"><label>浏览权限</label><select name="visibility"><option ${note.visibility === "作者与负责人" ? "selected" : ""}>作者与负责人</option><option ${note.visibility === "项目全体成员" ? "selected" : ""}>项目全体成员</option><option ${note.visibility === "指定成员" ? "selected" : ""}>指定成员</option></select></div>
         <div class="field full"><label>正文</label><textarea required name="content" data-note-content style="min-height:220px">${escapeHtml(note.content)}</textarea></div>
         <div class="field full"><label>继续添加图片与附件</label><input type="file" name="noteFiles" data-note-file-input multiple /><small class="field-hint">现有附件会保留；支持选择多个文件或直接粘贴图片。</small>${renderPendingNoteFiles()}</div>
-      </div><div class="modal-actions"><button type="button" class="button" data-action="close-modal">取消</button><button class="button primary">保存修改</button></div></form>`,
+      </div><div class="modal-actions"><button type="button" class="button" data-action="close-modal">取消</button><button type="submit" class="button primary">保存修改</button></div></form>`,
       true,
     );
   }
@@ -2141,7 +2141,7 @@ document.addEventListener("submit", async (event) => {
     );
     const primaryNode = nodeById(project);
     const noteId = uid("note");
-    const submitButton = event.target.querySelector("button[type='submit']");
+    const submitButton = event.submitter || event.target.querySelector("button[type='submit']");
     fileOperationBusy = true;
     submitButton.disabled = true;
     submitButton.textContent = pendingNoteFiles.length ? "正在上传附件……" : "正在保存……";
@@ -2271,7 +2271,7 @@ document.addEventListener("submit", async (event) => {
     const id = state.editing.id;
     const editProject = projectById();
     const editNode = nodeById(editProject);
-    const submitButton = event.target.querySelector("button[type='submit']");
+    const submitButton = event.submitter || event.target.querySelector("button[type='submit']");
     fileOperationBusy = true;
     submitButton.disabled = true;
     submitButton.textContent = pendingNoteFiles.length ? "正在上传附件……" : "正在保存……";
